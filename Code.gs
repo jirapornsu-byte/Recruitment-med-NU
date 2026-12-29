@@ -9,12 +9,16 @@ function doGet() {
     .evaluate()
     .setTitle('ระบบสรรหาบุคลากร คณะแพทยศาสตร์ มน.')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    ;
 }
 
 // 📝 ฟังก์ชันบันทึกการส่งใบสมัครใหม่ลงในชีต "ส่งใบสมัคร"
 // คอลัมน์ในชีตเรียงตามลำดับ array ที่ appendRow ด้านล่าง (A, B, C, ... ตามลำดับ)
 function submitApplication(appData) {
+  var created=[], lock=LockService.getScriptLock(), saved=false;
+  try {
+    validate_(appData);
+  } catch(e){return {success:false,message:e.message}}
   try {
     var ss = SpreadsheetApp.openById(SHEET_ID);
     var sheet = ss.getSheetByName('ส่งใบสมัคร');
@@ -29,6 +33,7 @@ function submitApplication(appData) {
       return { success: false, message: 'กรุณากรอกเลขประจำตัวประชาชน' };
     }
 
+    lock.waitLock(30000);
     var data = sheet.getDataRange().getValues();
     var idClean = appData.citizenId.toString().replace(/[^0-9]/g, '').trim();
 
@@ -48,6 +53,7 @@ function submitApplication(appData) {
     // 🗂️ เรียกใช้งานโฟลเดอร์ Google Drive
     var folder = DriveApp.getFolderById(FOLDER_ID);
 
+    if(folder.getSharingAccess()!==DriveApp.Access.PRIVATE) throw Error('folder');
     function uploadFile(fileData, prefixName) {
       if (!fileData || !fileData.data || fileData.data === "") return "ไม่ได้แนบเอกสาร";
       try {
@@ -56,10 +62,10 @@ function submitApplication(appData) {
         var safeName = appData.name ? appData.name.toString().trim() : "ไม่ระบุชื่อ";
         var blob = Utilities.newBlob(bytes, contentType, prefixName + "_" + safeName + "_" + fileData.name);
         var file = folder.createFile(blob);
-        file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+        created.push(file);
         return file.getUrl();
       } catch(e) {
-        return "อัปโหลดไม่สำเร็จ";
+        throw e;
       }
     }
 
@@ -81,7 +87,12 @@ function submitApplication(appData) {
     var safePhone2 = appData.phone2 ? "'" + appData.phone2.toString().replace(/[^0-9]/g, '').trim() : "";
 
     // บันทึกข้อมูลลงแถวใหม่ — เรียงตามหัวข้อ 1-8 ของแบบฟอร์ม
-    sheet.appendRow([
+    var header='วุฒิการศึกษาสูงสุด';
+    if(sheet.getMaxColumns()<107) sheet.insertColumnsAfter(sheet.getMaxColumns(),107-sheet.getMaxColumns());
+    var cell=sheet.getRange(1,107);
+    if(cell.isBlank() && sheet.getLastColumn()<=106) cell.setValue(header);
+    if(cell.getValue()!==header) throw Error('DC');
+    var row=[
       "'" + idClean,                                          // เลขประจำตัวประชาชน
       appData.position || "",                                 // ตำแหน่งที่สมัคร
       appData.department || "",                                // หน่วยงาน
@@ -197,12 +208,17 @@ function submitApplication(appData) {
       appData.readinessDate || "",
       appData.readinessOther || "",
       // ----- เวลาที่ส่ง -----
-      new Date()
-    ]);
+      new Date(), appData.highest
+    ];
+    sheet.appendRow(row.map(safeCell_));
+    saved=true;
 
     return { success: true };
   } catch(e) {
-    return { success: false, message: e.toString() };
+    return { success: false, message: 'บันทึกไม่สำเร็จ กรุณาลองใหม่หรือติดต่อ HR' };
+  } finally {
+    if(!saved) created.forEach(function(f){try{f.setTrashed(true)}catch(e){console.error(e)}});
+    if(lock.hasLock()) lock.releaseLock();
   }
 }
 
@@ -336,7 +352,7 @@ function saveSurvey(citizenId, rating, feedback) {
     }
     var aiResult = analyzeSentimentAI(feedback);
     if (!citizenId) citizenId = "";
-    sheet.appendRow(["'" + citizenId.toString().replace(/[^0-9]/g, ''), rating, feedback, aiResult, new Date()]);
+    sheet.appendRow(["'" + citizenId.toString().replace(/[^0-9]/g, ''), safeCell_(String(rating)), safeCell_(String(feedback)), aiResult, new Date()]);
     return { success: true };
   } catch(e) {
     return { success: false, message: e.toString() };
@@ -351,7 +367,7 @@ function forceAuth() {
 
 // 👨‍💼 ฟังก์ชันดึงข้อมูลผู้สมัครสำหรับเจ้าหน้าที่ (Staff Panel)
 // คืนข้อมูลทุกฟิลด์จากชีต "ส่งใบสมัคร" ตามเลขประจำตัวประชาชน
-function getApplicantData(citizenId) {
+function fullRecord_(citizenId) {
   if (!citizenId) return { success: false, message: '❌ ไม่พบข้อมูลการค้นหา' };
   var idClean = citizenId.toString().replace(/[^0-9]/g, '').trim();
   if (idClean.length !== 13) return { success: false, message: '❌ รูปแบบเลขประจำตัวประชาชนไม่ถูกต้อง' };
@@ -366,7 +382,7 @@ function getApplicantData(citizenId) {
     var rowId = data[i][0].toString().replace(/[^0-9]/g, '').trim();
     if (rowId !== idClean) continue;
 
-    var r = data[i];
+    var r = data[i].map(v=>v instanceof Date?Utilities.formatDate(v,'Asia/Bangkok','dd/MM/yyyy'):v);
     // คอลัมน์เรียงตาม appendRow ใน submitApplication:
     // 0=citizenId, 1=position, 2=department,
     // 3=title, 4=name, 5=nickname, 6=nameEN,
@@ -399,6 +415,7 @@ function getApplicantData(citizenId) {
 
     return {
       success: true,
+      age:r[16]||'', highest:r[106]||'', militaryUrl:r[95], otherUrl:r[97], otherDetail:r[98],
       citizenId:       r[0]  ? r[0].toString().replace(/[^0-9]/g,'') : '',
       position:        r[1]  || '', department:    r[2]  || '',
       title:           r[3]  || '', name:          r[4]  || '', nickname:      r[5]  || '', nameEN:        r[6]  || '',
@@ -437,4 +454,64 @@ function getApplicantData(citizenId) {
     };
   }
   return { success: false, message: '❌ ไม่พบข้อมูลผู้สมัครที่มีเลขประจำตัวประชาชนนี้ในระบบ' };
+}
+
+function safeCell_(v){
+  return typeof v==='string' && /^\s*[=+@-]/.test(v) ? "'"+v : v;
+}
+function validate_(a){
+  for(const key of ['position','name','title','dob','maritalStatus','highest','experienceText']){
+    if(typeof a[key]!=='string'||!a[key].trim()||a[key]==='ไม่ระบุ') throw Error('กรุณากรอกข้อมูลส่วนตัว วุฒิ และประวัติการทำงานให้ครบ');
+  }
+  const today=Utilities.formatDate(new Date(),'Asia/Bangkok','yyyy-MM-dd');
+  const age=Number(today.slice(0,4))-Number(a.dob.slice(0,4))-(today.slice(5)<a.dob.slice(5)?1:0);
+  if(!/^\d{4}-\d\d-\d\d$/.test(a.dob)||isNaN(Date.parse(a.dob))||new Date(a.dob).toISOString().slice(0,10)!==a.dob||age<1||age>120||age!==Number(a.age)) throw Error('กรุณาตรวจสอบอายุเต็มปีและวันเกิด');
+  a.age=age;
+  const required=['photo','medical','transcript','degree','idCard','houseReg'];
+  const signatures={'image/jpeg':[255,216,255],'image/png':[137,80,78,71,13,10,26,10],'application/pdf':[37,80,68,70,45]};
+  for(const key of required.concat(['license','nameChange','workCert','militaryFile','otherDoc'])){
+    const f=a[key];
+    if(!f&&!required.includes(key)) continue;
+    const m=f&&typeof f.data==='string'&&/^data:(image\/jpeg|image\/png|application\/pdf);base64,/.exec(f.data);
+    if(!m||key==='photo'&&m[1]==='application/pdf'||f.data.length>7000000) throw Error('ตรวจสอบเอกสารบังคับ 6 รายการ ชนิดและขนาดไฟล์');
+    const bytes=Utilities.base64Decode(f.data.slice(m[0].length));
+    if(bytes.length>5242880||bytes.length<=signatures[m[1]].length||!signatures[m[1]].every((b,i)=>(bytes[i]&255)===b)) throw Error('ไฟล์ไม่ตรงชนิดหรือเกิน 5 MB');
+  }
+}
+function role_(key){
+  const props=PropertiesService.getScriptProperties();
+  if(typeof key==='string'&&key.length>=20){
+    if(key===props.getProperty('HR_KEY')) return 'HR';
+    if(key===props.getProperty('PANEL_KEY')) return 'กรรมการ';
+  }
+  throw Error('รหัสเข้าใช้งานไม่ถูกต้อง');
+}
+function roster_(role){
+  const ss=SpreadsheetApp.openById(SHEET_ID);
+  const board=ss.getSheetByName('Applicants');
+  const statuses=new Map();
+  if(board) board.getDataRange().getDisplayValues().slice(1).forEach(r=>statuses.set(r[0].replace(/\D/g,''),r[3].trim()));
+  return ss.getSheetByName('ส่งใบสมัคร').getDataRange().getDisplayValues().slice(1).map((r,i)=>{
+    const id=r[0].replace(/\D/g,'');
+    const status=statuses.get(id)||'รอตรวจสอบ';
+    if(id.length!==13||role!=='HR'&&status!=='มีสิทธิ์สัมภาษณ์') return null;
+    const item={number:i+2,name:r[3]+' '+r[4],position:r[1],department:r[2],highest:r[106]||'',status};
+    if(role==='HR') Object.assign(item,{id,count:[88,89,91,92,94,96].filter(j=>/^https:\/\/drive\.google\.com\//.test(r[j])).length});
+    return item;
+  }).filter(Boolean);
+}
+function listApplicants(key){
+  const role=role_(key);
+  return {role,items:roster_(role)};
+}
+function getApplicantData(key,number){
+  const role=role_(key);
+  const sheet=SpreadsheetApp.openById(SHEET_ID).getSheetByName('ส่งใบสมัคร');
+  if(!Number.isInteger(number)||number<2||number>sheet.getLastRow()) throw Error('ไม่พบข้อมูล');
+  const r=sheet.getRange(number,1,1,sheet.getLastColumn()).getDisplayValues()[0];
+  const id=r[0].replace(/\D/g,'');
+  if(role==='HR') return fullRecord_(id);
+  const board=SpreadsheetApp.openById(SHEET_ID).getSheetByName('Applicants');
+  if(!board||!board.getDataRange().getDisplayValues().slice(1).some(b=>b[0].replace(/\D/g,'')===id&&b[3].trim()==='มีสิทธิ์สัมภาษณ์')) throw Error('ไม่มีสิทธิ์');
+  return {name:r[3]+' '+r[4],position:r[1],department:r[2],age:r[16],highest:r[106]||'',education:r[56],experience:r[73],training:r[63],languages:r[64],skills:r[71],works:r[85]};
 }
